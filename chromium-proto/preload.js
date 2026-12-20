@@ -17,19 +17,40 @@ webFrame.executeJavaScript(`(() => {
   window.Notification = W;
 })()`);
 
-// While hidden, force a full V8 GC every 60 s (needs --expose-gc). Nothing
-// runs while the window is visible, so there is no jank.
-let timer = null;
+// While hidden, force a full V8 GC and drop the renderer's resource cache:
+// first 15 s after hiding, then every 60 s (needs --expose-gc). Both timers are
+// cancelled as soon as the window is shown, so a GC never runs while visible.
+const FIRST_MS = 15000;
+const EVERY_MS = 60000;
+let first = null;
+let every = null;
+
+function reclaim() {
+  if (!document.hidden) return;
+  try {
+    if (typeof globalThis.gc === 'function') globalThis.gc();
+    webFrame.clearCache();
+  } catch (_) {}
+}
+
+function stop() {
+  clearTimeout(first);
+  clearInterval(every);
+  first = every = null;
+}
+
 function onVis() {
-  if (document.hidden && !timer) {
-    const run = () => { try { globalThis.gc && globalThis.gc(); webFrame.clearCache(); } catch (_) {} };
-    setTimeout(run, 15000);
-    timer = setInterval(run, 60000);
-  } else if (!document.hidden && timer) {
-    clearInterval(timer);
-    timer = null;
+  if (!document.hidden) {
+    stop();
+  } else if (!first && !every) {
+    first = setTimeout(() => {
+      first = null;
+      reclaim();
+      every = setInterval(reclaim, EVERY_MS);
+    }, FIRST_MS);
   }
 }
+
 window.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', onVis);
   onVis();

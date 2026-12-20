@@ -1,7 +1,11 @@
 // WaLite: WhatsApp Web (with calls) on the system Chromium runtime (electron41),
 // fast while visible, memory reclaimed while hidden. Run: electron41 chromium-proto
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, Tray, clipboard, ipcMain, nativeImage, screen, session, shell } = require('electron');
+const fs = require('fs');
 const path = require('path');
+
+const HOME_URL = 'https://web.whatsapp.com/';
+const env = (name) => ['1', 'true', 'yes'].includes(String(process.env[name] || '').toLowerCase());
 
 const PROFILE = path.join(app.getPath('home'), '.local/share/walite-chromium');
 app.setPath('userData', PROFILE);
@@ -17,13 +21,20 @@ sw('disable-features', [
   'MediaRouter',
   'OptimizationHints',
   'Translate',
-  'CalculateNativeWinOcclusion',
+  // MPRIS media-key service (voice notes would register a desktop media player).
+  'HardwareMediaKeyHandling',
 ].join(','));
+// No component updater, variations fetches or other background traffic.
+sw('disable-background-networking');
 // Speed while visible: full JIT, GPU compositing, roomy heap cap (a tight cap
 // caused GC stalls). RAM is reclaimed only while hidden (see preload.js).
 // --expose-gc lets preload trigger that background GC.
 sw('js-flags', '--max-old-space-size=1024 --expose-gc');
-if (process.env.WALITE_NO_GPU) sw('disable-gpu');
+if (env('WALITE_NO_GPU')) {
+  sw('disable-gpu');
+  // Without this Chromium still loads SwiftShader (software WebGL) into the GPU process.
+  sw('disable-software-rasterizer');
+}
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
   `Chrome/${process.versions.chrome} Safari/537.36`;
@@ -69,10 +80,14 @@ const ENABLE_CALLING_HOOK = `(() => {
 //   match the UA string (Electron says "Chromium"). WALITE_NO_UA_HINTS=1 skips it.
 // - injects ENABLE_CALLING_HOOK into every new document.
 async function preparePage(wc) {
-  const hints = !process.env.WALITE_NO_UA_HINTS;
-  const calls = !process.env.WALITE_NO_CALL_FLAG;
+  const hints = !env('WALITE_NO_UA_HINTS');
+  const calls = !env('WALITE_NO_CALL_FLAG');
   if (!hints && !calls) return;
+  // The debugger must stay attached: CDP drops both the injected script and the
+  // UA override when the session detaches. After a renderer crash it is gone
+  // already, so detach any stale session before attaching again.
   try {
+    if (wc.debugger.isAttached()) wc.debugger.detach();
     wc.debugger.attach('1.3');
   } catch (e) {
     console.error('walite: cannot attach debugger:', e.message);
@@ -119,8 +134,58 @@ let tray = null;
 let quitting = false;
 let win = null;
 
+// Only WhatsApp itself may be loaded in the window or ask for permissions.
+function isWhatsApp(url) {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'https:' && (u.hostname === 'whatsapp.com' || u.hostname.endsWith('.whatsapp.com'));
+  } catch (_) {
+    return false;
+  }
+}
+
+// Chat content is untrusted: never hand file:, custom or app schemes to xdg-open.
+function openExternal(url) {
+  if (/^(https?:|mailto:|tel:)/i.test(url)) {
+    shell.openExternal(url).catch((e) => console.error('walite: cannot open', url, e.message));
+  }
+}
+
+// Never overwrite an existing download: "a.pdf" -> "a (1).pdf".
+function uniquePath(dir, name) {
+  const base = path.basename(name || 'whatsapp-download');
+  const ext = path.extname(base);
+  const stem = base.slice(0, base.length - ext.length);
+  let p = path.join(dir, base);
+  for (let i = 1; fs.existsSync(p); i++) p = path.join(dir, `${stem} (${i})${ext}`);
+  return p;
+}
+
+// Window size/position/zoom, restored on the next start.
+const STATE_FILE = path.join(PROFILE, 'window-state.json');
+function loadState() {
+  try {
+    const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    return s && typeof s === 'object' ? s : {};
+  } catch (_) {
+    return {};
+  }
+}
+function saveState() {
+  if (!win || win.isDestroyed()) return;
+  const state = {
+    bounds: win.getNormalBounds(),
+    maximized: win.isMaximized(),
+    zoom: win.webContents.getZoomLevel(),
+  };
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state));
+  } catch (e) {
+    console.error('walite: cannot save window state:', e.message);
+  }
+}
+
 // Logo assets: ./assets when installed, ../assets when run from the repo.
-const fs = require('fs');
 const ASSETS = [path.join(__dirname, 'assets'), path.join(__dirname, '..', 'assets')]
   .find((d) => fs.existsSync(path.join(d, 'logo-32.png')));
 
@@ -159,34 +224,97 @@ if (!app.requestSingleInstanceLock()) {
 
   app.on('before-quit', () => {
     quitting = true;
+    saveState();
   });
 
   app.whenReady().then(() => {
-    session.defaultSession.setPermissionRequestHandler((wc, perm, cb) => {
-      cb(['media', 'notifications', 'clipboard-sanitized-write', 'fullscreen'].includes(perm));
+    const ses = session.defaultSession;
+    const spellcheck = env('WALITE_SPELLCHECK');
+    // Off by default: the hunspell dictionaries cost RAM and are downloaded on start.
+    ses.setSpellCheckerEnabled(spellcheck);
+
+    const ALLOWED = ['media', 'notifications', 'clipboard-sanitized-write', 'fullscreen'];
+    ses.setPermissionRequestHandler((wc, perm, cb, details) => {
+      cb(ALLOWED.includes(perm) && isWhatsApp((details && details.requestingUrl) || wc.getURL()));
     });
 
-    session.defaultSession.on('will-download', (event, item) => {
-      item.setSavePath(path.join(app.getPath('downloads'), item.getFilename()));
+    ses.on('will-download', (event, item) => {
+      item.setSavePath(uniquePath(app.getPath('downloads'), item.getFilename()));
     });
 
+    const state = loadState();
+    const b = state.bounds || {};
+    const ok = ['x', 'y', 'width', 'height'].every((k) => Number.isFinite(b[k])) && b.width >= 300 && b.height >= 300;
+    // Ignore a saved position that is no longer on any monitor.
+    const onScreen = ok && screen.getAllDisplays().some(({ workArea: a }) =>
+      b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y);
     win = new BrowserWindow({
-      width: 1100, height: 760, title: 'WhatsApp',
+      width: ok ? b.width : 1100, height: ok ? b.height : 760,
+      ...(onScreen ? { x: b.x, y: b.y } : {}),
+      title: 'WhatsApp',
+      backgroundColor: '#111b21', // no white flash before WhatsApp paints
       icon: ASSETS ? path.join(ASSETS, 'logo-256.png') : undefined,
-      show: !process.env.WALITE_HIDDEN,
+      show: false,
       webPreferences: {
         preload: path.join(__dirname, 'preload.js'),
         backgroundThrottling: true,
-        spellcheck: false,
+        spellcheck,
         contextIsolation: true,
+        sandbox: true,
       },
     });
+    // maximize() also shows the window, so with WALITE_HIDDEN defer it to the first show.
+    if (state.maximized) {
+      if (env('WALITE_HIDDEN')) win.once('show', () => win.maximize());
+      else win.maximize();
+    }
+    if (!env('WALITE_HIDDEN')) win.show();
     win.setMenu(null);
     win.webContents.setUserAgent(UA);
     win.webContents.setWindowOpenHandler(({ url }) => {
-      shell.openExternal(url);
+      openExternal(url);
       return { action: 'deny' };
     });
+    // Links that would navigate the window away from WhatsApp open in the browser instead.
+    win.webContents.on('will-navigate', (event, url) => {
+      if (!isWhatsApp(url)) {
+        event.preventDefault();
+        openExternal(url);
+      }
+    });
+
+    // Electron has no default context menu: copy/paste, links, spelling.
+    win.webContents.on('context-menu', (_e, p) => {
+      const items = [];
+      if (p.misspelledWord) {
+        for (const s of p.dictionarySuggestions.slice(0, 5)) {
+          items.push({ label: s, click: () => win.webContents.replaceMisspelling(s) });
+        }
+        items.push({ label: 'Add to dictionary', click: () => ses.addWordToSpellCheckerDictionary(p.misspelledWord) });
+        items.push({ type: 'separator' });
+      }
+      if (p.linkURL && /^(https?:|mailto:|tel:)/i.test(p.linkURL)) {
+        items.push({ label: 'Open link in browser', click: () => openExternal(p.linkURL) });
+        items.push({ label: 'Copy link', click: () => clipboard.writeText(p.linkURL) });
+        items.push({ type: 'separator' });
+      }
+      const f = p.editFlags;
+      if (p.isEditable) items.push({ role: 'cut', enabled: f.canCut });
+      if (p.isEditable || p.selectionText) items.push({ role: 'copy', enabled: f.canCopy });
+      if (p.isEditable) items.push({ role: 'paste', enabled: f.canPaste });
+      if (p.isEditable) items.push({ role: 'selectAll' });
+      while (items.length && items[items.length - 1].type === 'separator') items.pop();
+      if (items.length) Menu.buildFromTemplate(items).popup({ window: win });
+    });
+
+    // Remember size/position: debounced while moving, and on hide/quit.
+    let saveTimer = null;
+    const saveSoon = () => {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(saveState, 1000);
+    };
+    for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveSoon);
+    win.webContents.on('zoom-changed', saveSoon);
 
     const contextMenu = Menu.buildFromTemplate([
       {
@@ -225,12 +353,14 @@ if (!app.requestSingleInstanceLock()) {
 
     // Web notification clicked (wrapped in preload.js) → bring window up.
     ipcMain.on('walite-focus', () => {
+      if (!win) return;
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
     });
 
     win.on('close', (event) => {
+      saveState();
       if (!quitting) {
         event.preventDefault();
         win.hide();
@@ -255,22 +385,82 @@ if (!app.requestSingleInstanceLock()) {
       }
     });
 
-    win.webContents.on('before-input-event', (event, input) => {
-      if (input.type === 'keyDown' && (input.control || input.meta)) {
-        if (input.key.toLowerCase() === 'q') {
-          event.preventDefault();
-          quitting = true;
-          app.quit();
-        } else if (input.key.toLowerCase() === 'r') {
-          event.preventDefault();
-          win.webContents.reload();
-        }
+    const wc = win.webContents;
+    const zoomBy = (d) => {
+      wc.setZoomLevel(d === 0 ? 0 : Math.min(4, Math.max(-3, wc.getZoomLevel() + d)));
+      saveSoon();
+    };
+    wc.on('before-input-event', (event, input) => {
+      if (input.type !== 'keyDown' || !(input.control || input.meta)) return;
+      const key = input.key.toLowerCase();
+      if (key === 'q') {
+        quitting = true;
+        app.quit();
+      } else if (key === 'r') {
+        wc.reload();
+      } else if (key === '+' || key === '=') {
+        zoomBy(0.5);
+      } else if (key === '-') {
+        zoomBy(-0.5);
+      } else if (key === '0') {
+        zoomBy(0);
+      } else {
+        return;
+      }
+      event.preventDefault();
+    });
+    // Zoom is per origin, so restore it once WhatsApp (not about:blank) has loaded;
+    // Chromium then keeps it across reloads.
+    let zoomRestored = !Number.isFinite(state.zoom);
+    wc.on('did-finish-load', () => {
+      if (!zoomRestored && isWhatsApp(wc.getURL())) {
+        zoomRestored = true;
+        wc.setZoomLevel(state.zoom);
       }
     });
 
     // The CDP override needs a live renderer, so load a blank page first.
-    win.loadURL('about:blank')
-      .then(() => preparePage(win.webContents))
-      .then(() => win.loadURL('https://web.whatsapp.com/', { userAgent: UA }));
+    let booting = null;
+    const boot = () => {
+      if (!booting) {
+        booting = wc.loadURL('about:blank')
+          .then(() => preparePage(wc))
+          .then(() => wc.loadURL(HOME_URL, { userAgent: UA }))
+          .catch((e) => console.error('walite: load failed:', e.message))
+          .finally(() => { booting = null; });
+      }
+      return booting;
+    };
+
+    // Offline at login (e.g. Wi-Fi not up yet): retry with backoff instead of
+    // leaving a blank window until the user presses Ctrl+R.
+    let retryDelay = 2000;
+    let retryTimer = null;
+    let loadFailed = false; // cleared only when a retry starts, not by error pages
+    wc.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+      if (!isMainFrame || code === -3 /* ERR_ABORTED */ || !isWhatsApp(url)) return;
+      loadFailed = true;
+      if (retryTimer) return;
+      console.error(`walite: ${desc} (${code}); retrying in ${retryDelay / 1000} s`);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        loadFailed = false;
+        wc.loadURL(HOME_URL, { userAgent: UA }).catch(() => {});
+      }, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, 60000);
+    });
+    // Reset the backoff only after a load that really succeeded.
+    wc.on('did-stop-loading', () => {
+      if (!loadFailed && isWhatsApp(wc.getURL())) retryDelay = 2000;
+    });
+
+    // Renderer crashed or was OOM-killed: start over (re-injects the CDP hooks).
+    wc.on('render-process-gone', (_e, details) => {
+      if (details.reason === 'clean-exit') return;
+      console.error('walite: renderer gone:', details.reason);
+      setTimeout(boot, 1000);
+    });
+
+    boot();
   });
 }

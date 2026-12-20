@@ -6,18 +6,21 @@
 mod tray;
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use webkit2gtk::{
-    CacheModel, CookieManagerExt, DeviceInfoPermissionRequest, CookiePersistentStorage, DownloadExt, HardwareAccelerationPolicy,
-    MemoryPressureSettings, NavigationPolicyDecision, NavigationPolicyDecisionExt, NavigationType,
-    NotificationExt, NotificationPermissionRequest, PermissionRequestExt, PolicyDecisionExt,
-    PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, SecurityOrigin,
-    SettingsExt, URIRequestExt, UserMediaPermissionRequest,
-    WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager, WebsiteDataManagerExt,
+    CacheModel, CookieManagerExt, CookiePersistentStorage, DeviceInfoPermissionRequest, DownloadExt,
+    HardwareAccelerationPolicy, LoadEvent, MemoryPressureSettings, NavigationPolicyDecision,
+    NavigationPolicyDecisionExt, NavigationType, NetworkError, NotificationExt,
+    NotificationPermissionRequest, PermissionRequestExt, PolicyDecisionExt, PolicyDecisionType,
+    PolicyError, ResponsePolicyDecision, ResponsePolicyDecisionExt, SecurityOrigin, SettingsExt,
+    URIRequestExt,
+    UserMediaPermissionRequest, WebContext, WebContextExt, WebProcessTerminationReason, WebView,
+    WebViewExt, WebsiteDataManager, WebsiteDataManagerExt, WebsiteDataManagerExtManual,
+    WebsiteDataTypes,
 };
 
 const APP_ID: &str = "az.walite.WaLite";
@@ -31,6 +34,12 @@ const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
 /// Measured: WhatsApp needs ~500 MB live; a lower limit keeps WebKit in
 /// permanent "critical" mode (cache purge + GC every poll) and makes the UI janky.
 const DEFAULT_MEM_LIMIT_MB: u32 = 1200;
+
+/// While the window is hidden, drop WebKit's in-memory resource cache (decoded
+/// images, scripts) this often. The disk cache is kept, so nothing is re-downloaded.
+const HIDDEN_CACHE_CLEAR_SECS: u32 = 60;
+const DEFAULT_SIZE: (i32, i32) = (1100, 760);
+const ZOOM_RANGE: (f64, f64) = (0.5, 3.0);
 
 pub enum Cmd {
     Toggle,
@@ -57,9 +66,14 @@ fn dirs() -> (PathBuf, PathBuf) {
 fn memory_settings(limit_mb: u32) -> MemoryPressureSettings {
     let mut s = MemoryPressureSettings::new();
     s.set_memory_limit(limit_mb);
-    // Trim at ~60% (≈720 MB), get aggressive at ~80%, never kill the process.
-    s.set_conservative_threshold(0.6);
+    // Release caches from ~1/3 of the limit (≈400 MB), get aggressive at 80%,
+    // never kill the process. Order matters: WebKit rejects a conservative
+    // threshold >= the current strict one (default 0.5), so set strict first.
+    // (Earlier builds asked for 0.6 conservative before raising strict; the call
+    // was rejected and WebKit's default 0.33 applied, which is what the README
+    // numbers were measured with, so that value is kept explicitly.)
     s.set_strict_threshold(0.8);
+    s.set_conservative_threshold(0.33);
     s.set_kill_threshold(0.0);
     s.set_poll_interval(30.0);
     s
@@ -67,7 +81,10 @@ fn memory_settings(limit_mb: u32) -> MemoryPressureSettings {
 
 fn build_context() -> WebContext {
     let (data, cache) = dirs();
-    let limit = env_u32("WALITE_MEM_LIMIT").unwrap_or(DEFAULT_MEM_LIMIT_MB);
+    // Below ~400 MB WebKit would sit in permanent "critical" mode (see above).
+    let limit = env_u32("WALITE_MEM_LIMIT")
+        .unwrap_or(DEFAULT_MEM_LIMIT_MB)
+        .clamp(400, 16384);
 
     // Network process limit (static, must be set before the manager exists).
     WebsiteDataManager::set_memory_pressure_settings(&mut memory_settings(limit.min(256)));
@@ -108,15 +125,33 @@ fn build_context() -> WebContext {
         download.connect_decide_destination(|d, suggested| {
             let dir = glib::user_special_dir(glib::UserDirectory::Downloads)
                 .unwrap_or_else(glib::home_dir);
-            let name = std::path::Path::new(suggested)
-                .file_name()
-                .map(|n| n.to_owned())
-                .unwrap_or_else(|| "whatsapp-download".into());
-            d.set_destination(&dir.join(name).to_string_lossy());
+            d.set_destination(&unique_path(&dir, suggested).to_string_lossy());
             true
         });
     });
     ctx
+}
+
+/// A path in `dir` for `suggested` that does not overwrite an existing file:
+/// "a.pdf", then "a (1).pdf", "a (2).pdf", ... Only the file name is used, so a
+/// suggested name cannot escape `dir`.
+fn unique_path(dir: &Path, suggested: &str) -> PathBuf {
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
+        .unwrap_or("whatsapp-download");
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let mut path = dir.join(name);
+    let mut i = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({i}){ext}"));
+        i += 1;
+    }
+    path
 }
 
 /// Directory holding libwalite_ext.so: next to the binary (cargo builds) or
@@ -138,7 +173,18 @@ fn is_whatsapp(uri: &str) -> bool {
     host == "whatsapp.com" || host.ends_with(".whatsapp.com") || host.ends_with(".whatsapp.net")
 }
 
+/// Schemes that may be handed to the desktop. Chat content is untrusted, so
+/// file:, custom and app schemes are never passed to xdg-open.
+fn is_safe_external(uri: &str) -> bool {
+    let lower = uri.get(..8).unwrap_or(uri).to_ascii_lowercase();
+    ["https://", "http://", "mailto:", "tel:"].iter().any(|p| lower.starts_with(p))
+}
+
 fn open_external(uri: &str) {
+    if !is_safe_external(uri) {
+        eprintln!("walite: refusing to open {uri}");
+        return;
+    }
     if let Err(e) = gio::AppInfo::launch_default_for_uri(uri, None::<&gio::AppLaunchContext>) {
         eprintln!("walite: cannot open {uri}: {e}");
     }
@@ -150,10 +196,12 @@ fn build_webview(ctx: &WebContext) -> WebView {
         s.set_user_agent(Some(USER_AGENT));
         s.set_enable_page_cache(false);
         s.set_enable_back_forward_navigation_gestures(false);
-        s.set_enable_offline_web_application_cache(false);
         s.set_enable_html5_local_storage(true);
         s.set_enable_html5_database(true);
         s.set_enable_media_stream(true); // voice notes, calls (mic/camera)
+        // WhatsApp does not need WebGL; without GPU it would be a software
+        // (llvmpipe) context in the web process. WALITE_WEBGL=1 re-enables it.
+        s.set_enable_webgl(env_flag("WALITE_WEBGL"));
         // Voice/video calls need WebRTC. WALITE_NO_CALLS=1 turns it off.
         s.set_enable_webrtc(!env_flag("WALITE_NO_CALLS"));
         s.set_enable_developer_extras(env_flag("WALITE_DEVTOOLS"));
@@ -223,15 +271,100 @@ fn present(window: &gtk::ApplicationWindow) {
     window.present();
 }
 
+/// Window size, maximized flag and zoom, kept in a one-line text file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WinState {
+    width: i32,
+    height: i32,
+    maximized: bool,
+    zoom: f64,
+}
+
+impl Default for WinState {
+    fn default() -> Self {
+        WinState { width: DEFAULT_SIZE.0, height: DEFAULT_SIZE.1, maximized: false, zoom: 1.0 }
+    }
+}
+
+impl WinState {
+    fn parse(s: &str) -> Option<Self> {
+        let mut it = s.split_whitespace();
+        let st = WinState {
+            width: it.next()?.parse().ok()?,
+            height: it.next()?.parse().ok()?,
+            maximized: it.next()? == "1",
+            zoom: it.next()?.parse().ok()?,
+        };
+        let sane = st.width >= 300 && st.height >= 300 && st.zoom.is_finite();
+        sane.then(|| WinState { zoom: st.zoom.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1), ..st })
+    }
+
+    fn serialize(&self) -> String {
+        format!("{} {} {} {}\n", self.width, self.height, u8::from(self.maximized), self.zoom)
+    }
+
+    fn file() -> PathBuf {
+        dirs().0.join("window-state")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::file())
+            .ok()
+            .and_then(|s| Self::parse(&s))
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Err(e) = std::fs::write(Self::file(), self.serialize()) {
+            eprintln!("walite: cannot save window state: {e}");
+        }
+    }
+}
+
 fn build_ui(app: &gtk::Application) {
     let ctx = build_context();
     let webview = build_webview(&ctx);
+    let state = WinState::load();
 
     let window = gtk::ApplicationWindow::new(app);
     window.set_title("WhatsApp");
-    window.set_default_size(1100, 760);
+    window.set_default_size(state.width, state.height);
+    if state.maximized {
+        window.maximize();
+    }
+    webview.set_zoom_level(state.zoom);
     window.set_icon(Some(&tray::app_pixbuf(0)));
     window.add(&webview);
+
+    // Track the un-maximized size so a maximized window restores to it.
+    let normal_size = Rc::new(Cell::new((state.width, state.height)));
+    {
+        let normal_size = normal_size.clone();
+        window.connect_configure_event(move |w, _| {
+            if !w.is_maximized() {
+                normal_size.set(w.size());
+            }
+            false
+        });
+    }
+    let save_state = {
+        let window = window.clone();
+        let webview = webview.clone();
+        move || {
+            let (width, height) = normal_size.get();
+            WinState { width, height, maximized: window.is_maximized(), zoom: webview.zoom_level() }
+                .save();
+        }
+    };
+    app.connect_shutdown({
+        let save_state = save_state.clone();
+        move |_| save_state()
+    });
+
+    install_recovery(&webview);
+    if !env_flag("WALITE_NO_BG_GC") {
+        install_hidden_cache_clear(&ctx, &window);
+    }
 
     let (tx, rx) = async_channel::unbounded::<Cmd>();
     let tray = tray::spawn(tx);
@@ -271,6 +404,7 @@ fn build_ui(app: &gtk::Application) {
 
     // Close → hide to tray (keeps receiving messages). Without a tray, quit.
     window.connect_delete_event(move |w, _| {
+        save_state();
         if has_tray {
             w.hide();
             glib::Propagation::Stop
@@ -279,7 +413,7 @@ fn build_ui(app: &gtk::Application) {
         }
     });
 
-    // Ctrl+Q quits, Ctrl+R reloads.
+    // Ctrl+Q quits, Ctrl+R reloads, Ctrl +/-/0 zoom.
     {
         let app = app.clone();
         let webview = webview.clone();
@@ -289,10 +423,17 @@ fn build_ui(app: &gtk::Application) {
                 return glib::Propagation::Proceed;
             }
             let key = ev.keyval();
+            let zoom = |z: f64| webview.set_zoom_level(z.clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
             if key == k::q || key == k::Q {
                 app.quit();
             } else if key == k::r || key == k::R {
                 webview.reload();
+            } else if key == k::plus || key == k::equal || key == k::KP_Add {
+                zoom(webview.zoom_level() + 0.1);
+            } else if key == k::minus || key == k::KP_Subtract {
+                zoom(webview.zoom_level() - 0.1);
+            } else if key == k::_0 || key == k::KP_0 {
+                zoom(1.0);
             } else {
                 return glib::Propagation::Proceed;
             }
@@ -322,6 +463,78 @@ fn build_ui(app: &gtk::Application) {
     }
 }
 
+/// Keeps WhatsApp loaded without user action:
+/// - started offline (e.g. at login before Wi-Fi is up): retry with backoff,
+///   2 s doubling to 60 s, instead of leaving an error page until Ctrl+R;
+/// - web process crashed or was killed for exceeding the memory limit: reload.
+fn install_recovery(webview: &WebView) {
+    const FIRST_RETRY_SECS: u32 = 2;
+    let delay = Rc::new(Cell::new(FIRST_RETRY_SECS));
+    let pending = Rc::new(Cell::new(false));
+    let failed = Rc::new(Cell::new(false));
+    {
+        let (delay, pending, failed) = (delay.clone(), pending.clone(), failed.clone());
+        webview.connect_load_failed(move |wv, _, uri, err| {
+            failed.set(true);
+            // Offline errors come from GIO/libsoup (e.g. "Network is unreachable"),
+            // not WebKit's NetworkError domain, so retry on anything except a load
+            // we cancelled or that a policy decision (e.g. a download) replaced.
+            let cancelled = err.kind::<NetworkError>() == Some(NetworkError::Cancelled)
+                || err.kind::<PolicyError>().is_some();
+            if !cancelled && is_whatsapp(uri) && !pending.get() {
+                let secs = delay.get();
+                eprintln!("walite: {err}; retrying in {secs} s");
+                pending.set(true);
+                delay.set((secs * 2).min(60));
+                let (wv, pending, failed) = (wv.clone(), pending.clone(), failed.clone());
+                glib::timeout_add_seconds_local_once(secs, move || {
+                    pending.set(false);
+                    failed.set(false);
+                    wv.load_uri(HOME_URL);
+                });
+            }
+            false // still show WebKit's error page meanwhile
+        });
+    }
+    // Reset the backoff only after a load that really succeeded. `failed` is
+    // cleared only when a retry starts, because WebKit then loads its error page
+    // under the failed URL as a second, successful load.
+    webview.connect_load_changed(move |wv, ev| {
+        if ev == LoadEvent::Finished && !failed.get() && wv.uri().is_some_and(|u| is_whatsapp(&u)) {
+            delay.set(FIRST_RETRY_SECS);
+        }
+    });
+    webview.connect_web_process_terminated(|wv, reason| {
+        if reason != WebProcessTerminationReason::TerminatedByApi {
+            eprintln!("walite: web process terminated ({reason:?}); reloading");
+            wv.load_uri(HOME_URL);
+        }
+    });
+}
+
+/// While the window is hidden, periodically drop the web process's in-memory
+/// resource cache (the Chromium build does the same with webFrame.clearCache()).
+fn install_hidden_cache_clear(ctx: &WebContext, window: &gtk::ApplicationWindow) {
+    let Some(manager) = ctx.website_data_manager() else { return };
+    let window = window.downgrade();
+    glib::timeout_add_seconds_local(HIDDEN_CACHE_CLEAR_SECS, move || {
+        let Some(window) = window.upgrade() else { return glib::ControlFlow::Break };
+        if !window.is_visible() {
+            manager.clear(
+                WebsiteDataTypes::MEMORY_CACHE,
+                glib::TimeSpan(0), // 0 = everything, regardless of age
+                None::<&gio::Cancellable>,
+                |r| {
+                    if let Err(e) = r {
+                        eprintln!("walite: memory cache clear failed: {e}");
+                    }
+                },
+            );
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
 fn main() -> glib::ExitCode {
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::empty());
     app.connect_activate(|app| match app.windows().first() {
@@ -332,4 +545,66 @@ fn main() -> glib::ExitCode {
         None => build_ui(app),
     });
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_count_from_title() {
+        assert_eq!(unread_from_title("(3) WhatsApp"), 3);
+        assert_eq!(unread_from_title("( 12 ) WhatsApp"), 12);
+        assert_eq!(unread_from_title("WhatsApp"), 0);
+        assert_eq!(unread_from_title("(x) WhatsApp"), 0);
+        assert_eq!(unread_from_title(""), 0);
+    }
+
+    #[test]
+    fn whatsapp_hosts() {
+        assert!(is_whatsapp("https://web.whatsapp.com/"));
+        assert!(is_whatsapp("https://whatsapp.com"));
+        assert!(is_whatsapp("https://mmg.whatsapp.net/v/t62"));
+        assert!(is_whatsapp("blob:https://web.whatsapp.com/1234"));
+        assert!(!is_whatsapp("http://web.whatsapp.com/"));
+        assert!(!is_whatsapp("https://evilwhatsapp.com/"));
+        assert!(!is_whatsapp("https://web.whatsapp.com.evil.org/"));
+        assert!(!is_whatsapp("https://example.com/?u=web.whatsapp.com"));
+    }
+
+    #[test]
+    fn external_scheme_allowlist() {
+        assert!(is_safe_external("https://example.com"));
+        assert!(is_safe_external("HTTP://example.com"));
+        assert!(is_safe_external("mailto:a@b.c"));
+        assert!(is_safe_external("tel:+994"));
+        assert!(!is_safe_external("file:///etc/passwd"));
+        assert!(!is_safe_external("javascript:alert(1)"));
+        assert!(!is_safe_external("steam://run/1"));
+        assert!(!is_safe_external(""));
+    }
+
+    #[test]
+    fn downloads_never_overwrite_or_escape() {
+        let dir = std::env::temp_dir().join(format!("walite-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a.pdf"));
+        std::fs::write(dir.join("a.pdf"), b"").unwrap();
+        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (1).pdf"));
+        std::fs::write(dir.join("a (1).pdf"), b"").unwrap();
+        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (2).pdf"));
+        assert_eq!(unique_path(&dir, "../../etc/passwd"), dir.join("passwd"));
+        assert_eq!(unique_path(&dir, ".."), dir.join("whatsapp-download"));
+        assert_eq!(unique_path(&dir, ".bashrc"), dir.join(".bashrc"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn window_state_roundtrip() {
+        let st = WinState { width: 1280, height: 900, maximized: true, zoom: 1.2 };
+        assert_eq!(WinState::parse(&st.serialize()), Some(st));
+        assert_eq!(WinState::parse("10 10 0 1"), None);
+        assert_eq!(WinState::parse("garbage"), None);
+        assert_eq!(WinState::parse("800 600 0 9").map(|s| s.zoom), Some(ZOOM_RANGE.1));
+    }
 }

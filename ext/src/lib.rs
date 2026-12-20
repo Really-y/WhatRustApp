@@ -27,6 +27,7 @@ extern "C" {
         flags: c_int,
     ) -> c_ulong;
     fn g_object_ref(obj: Gpointer) -> Gpointer;
+    fn g_object_unref(obj: Gpointer);
 }
 #[link(name = "webkit2gtk-4.1")]
 extern "C" {
@@ -53,7 +54,8 @@ extern "C" {
 }
 
 const TICK_SECS: u32 = 15;
-/// While hidden: first GC one tick after hiding, then every 4 ticks (60 s).
+/// While hidden: GC on the first two ticks after hiding (the second pass frees
+/// what the first one's finalizers released), then every 4 ticks (60 s).
 const GC_EVERY_TICKS: u32 = 4;
 
 static PAGE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -114,7 +116,7 @@ extern "C" fn tick(_: Gpointer) -> c_int {
             return 1;
         }
         let n = HIDDEN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == 1 || n % GC_EVERY_TICKS == 0 {
+        if n <= 2 || n.is_multiple_of(GC_EVERY_TICKS) {
             let t = std::time::Instant::now();
             JSSynchronousGarbageCollectForDebugging(ctx);
             malloc_trim(0);
@@ -127,15 +129,23 @@ extern "C" fn tick(_: Gpointer) -> c_int {
 }
 
 extern "C" fn page_created(_ext: Gpointer, page: Gpointer, _data: Gpointer) {
-    // WaLite has a single page; keep the first one alive for the process lifetime.
-    if PAGE.load(Ordering::Relaxed).is_null() {
-        unsafe { PAGE.store(g_object_ref(page), Ordering::Relaxed) };
+    // WaLite has a single page. If WebKit reuses this process for a new page,
+    // follow the newest one instead of holding on to a closed page.
+    unsafe {
+        let old = PAGE.swap(g_object_ref(page), Ordering::Relaxed);
+        if !old.is_null() {
+            g_object_unref(old);
+        }
     }
+    HIDDEN_TICKS.store(0, Ordering::Relaxed);
 }
 
 /// Entry point looked up by WebKit.
+///
+/// # Safety
+/// `ext` must be the `WebKitWebExtension` WebKit passes when loading the module.
 #[no_mangle]
-pub extern "C" fn webkit_web_extension_initialize(ext: Gpointer) {
+pub unsafe extern "C" fn webkit_web_extension_initialize(ext: Gpointer) {
     if std::env::var_os("WALITE_NO_BG_GC").is_some() {
         return;
     }
