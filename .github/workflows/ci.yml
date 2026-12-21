@@ -31,10 +31,10 @@ jobs:
         with:
           node-version: 22
       - name: Syntax check
-        run: for f in chromium-proto/*.js; do node --check "$f"; done
+        run: for f in chromium-proto/*.js tests/*.mjs tests/smoke-crash/*.js; do node --check "$f"; done
       - name: Unit tests
         run: node --test tests/js/*.test.js
       - name: Shell and Python checks
         run: |
-          shellcheck install.sh bench/*.sh
+          shellcheck install.sh chromium-proto/launch.sh bench/*.sh tests/*.sh
           python3 -m py_compile bench/*.py

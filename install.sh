@@ -5,7 +5,8 @@
 #
 # Usage: ./install.sh [--main-only | --lite-only] [--autostart]
 #        ./install.sh --uninstall
-# Env:   ELECTRON=<binary>  Electron runtime for walite (default: electron41, else electron)
+# Env:   ELECTRON=<binary>  always use this Electron runtime for walite (default: the
+#                           newest one installed, looked up on every start)
 set -euo pipefail
 
 BIN_DIR="${HOME}/.local/bin"
@@ -40,7 +41,7 @@ for arg in "$@"; do
         --main-only) WANT_LITE=0 ;;
         --lite-only) WANT_MAIN=0 ;;
         --autostart) AUTOSTART=1 ;;
-        -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option: ${arg} (see --help)" >&2; exit 1 ;;
     esac
 done
@@ -52,18 +53,12 @@ fi
 cd "$(dirname "$0")"
 
 if [ "${WANT_MAIN}" = 1 ]; then
-    ELECTRON="${ELECTRON:-}"
-    if [ -z "${ELECTRON}" ]; then
-        for e in electron41 electron; do
-            if command -v "${e}" >/dev/null; then ELECTRON="${e}"; break; fi
-        done
-    fi
-    if [ -z "${ELECTRON}" ] || ! command -v "${ELECTRON}" >/dev/null; then
-        echo "Electron runtime not found. Arch: sudo pacman -S electron41" >&2
-        echo "Other distros: set ELECTRON=/path/to/electron, or use --lite-only" >&2
+    if ! RUNTIME="$(chromium-proto/launch.sh --which)"; then
+        echo "Without Electron, use --lite-only" >&2
         exit 1
     fi
-    ELECTRON="$(command -v "${ELECTRON}")"
+    # Pin a runtime only when one was asked for.
+    PINNED="${ELECTRON:+${RUNTIME}}"
 fi
 if [ "${WANT_LITE}" = 1 ]; then
     command -v cargo >/dev/null || { echo "cargo not found (install rust), or use --main-only" >&2; exit 1; }
@@ -87,15 +82,17 @@ if [ "${WANT_MAIN}" = 1 ]; then
     rm -f "${MAIN_BIN}"
     cat > "${MAIN_BIN}" << EOF
 #!/bin/sh
-exec "${ELECTRON}" "${CHROMIUM_APP}" "\$@"
+export ELECTRON="\${ELECTRON:-${PINNED}}"
+exec "${CHROMIUM_APP}/launch.sh" "\$@"
 EOF
     chmod +x "${MAIN_BIN}"
 
-    cat > "${MAIN_DESKTOP}" << 'EOF'
+    # Full path: desktops often start apps without ~/.local/bin in PATH.
+    cat > "${MAIN_DESKTOP}" << EOF
 [Desktop Entry]
 Name=WaLite
 Comment=WhatsApp Web (with calls)
-Exec=walite
+Exec="${MAIN_BIN}"
 Icon=walite
 Terminal=false
 Type=Application
@@ -108,11 +105,11 @@ if [ "${WANT_LITE}" = 1 ]; then
     install -Dm755 target/release/walite "${LITE_BIN}"
     install -Dm644 target/release/libwalite_ext.so "${EXT_LIB}"
 
-    cat > "${LITE_DESKTOP}" << 'EOF'
+    cat > "${LITE_DESKTOP}" << EOF
 [Desktop Entry]
 Name=WaLite Lite (no calls)
 Comment=WhatsApp Web on WebKitGTK, no calls
-Exec=walite-lite
+Exec="${LITE_BIN}"
 Icon=walite
 Terminal=false
 Type=Application
@@ -129,7 +126,7 @@ if [ "${AUTOSTART}" = 1 ]; then
 [Desktop Entry]
 Name=WaLite
 Comment=Start WaLite hidden in the tray
-Exec=env WALITE_HIDDEN=1 ${BIN_DIR}/${AUTO_EXEC}
+Exec=env WALITE_HIDDEN=1 "${BIN_DIR}/${AUTO_EXEC}"
 Icon=walite
 Terminal=false
 Type=Application
@@ -137,8 +134,21 @@ X-GNOME-Autostart-enabled=true
 EOF
 fi
 
+# WebKitGTK plays and records voice messages and video through GStreamer plugins,
+# which distros install separately.
+if [ "${WANT_LITE}" = 1 ] && command -v gst-inspect-1.0 >/dev/null; then
+    MISSING=""
+    for e in opusdec oggdemux qtdemux autoaudiosink avdec_aac avdec_h264; do
+        gst-inspect-1.0 --exists "${e}" || MISSING="${MISSING} ${e}"
+    done
+    if [ -n "${MISSING}" ]; then
+        echo "Note: walite-lite can't play all voice messages and videos yet (missing GStreamer elements:${MISSING})." >&2
+        echo "      Arch: sudo pacman -S gst-plugins-base gst-plugins-good gst-libav" >&2
+    fi
+fi
+
 echo "Installed:"
-[ "${WANT_MAIN}" = 1 ] && echo "  ${MAIN_BIN}  (with calls, ${ELECTRON})"
+[ "${WANT_MAIN}" = 1 ] && echo "  ${MAIN_BIN}  (with calls, ${RUNTIME})"
 [ "${WANT_LITE}" = 1 ] && echo "  ${LITE_BIN}  (no calls, WebKitGTK)"
 [ "${AUTOSTART}" = 1 ] && echo "  ${AUTOSTART_DESKTOP}  (starts hidden at login)"
 exit 0

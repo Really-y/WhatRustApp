@@ -1,6 +1,6 @@
 [package]
 name = "walite-ext"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2021"
 description = "WebKit web-process extension: full JS GC while WaLite is hidden"
 authors = ["Yusif Ezizov - Azedev <https://azedev.com>"]

@@ -4,11 +4,16 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { isWhatsApp, isSafeExternal, uniquePath, restoreBounds, unreadFromTitle, nextCrashDelay } = require('../../chromium-proto/util');
+const {
+  isWhatsApp, isCallPopout, wantsGpu, isSafeExternal, uniquePath, restoreBounds, unreadFromTitle, nextCrashDelay,
+} = require('../../chromium-proto/util');
 
-test('isWhatsApp accepts only https WhatsApp hosts', () => {
+test('isWhatsApp accepts only WhatsApp Web itself', () => {
   assert.ok(isWhatsApp('https://web.whatsapp.com/'));
-  assert.ok(isWhatsApp('https://whatsapp.com/foo'));
+  assert.ok(isWhatsApp('https://web.whatsapp.com'));
+  assert.ok(!isWhatsApp('https://whatsapp.com/foo'));
+  assert.ok(!isWhatsApp('https://faq.whatsapp.com/'));
+  assert.ok(!isWhatsApp('https://web.whatsapp.com:8443/'));
   assert.ok(isWhatsApp('https://WEB.WhatsApp.com/'));
   assert.ok(!isWhatsApp('http://web.whatsapp.com/'));
   assert.ok(!isWhatsApp('https://evilwhatsapp.com/'));
@@ -18,6 +23,29 @@ test('isWhatsApp accepts only https WhatsApp hosts', () => {
   assert.ok(!isWhatsApp('about:blank'));
   assert.ok(!isWhatsApp('not a url'));
   assert.ok(!isWhatsApp(undefined));
+});
+
+test('isCallPopout matches only the call window', () => {
+  assert.ok(isCallPopout('https://web.whatsapp.com/call/popout'));
+  assert.ok(isCallPopout('https://web.whatsapp.com/call/popout?incoming_ring=1'));
+  assert.ok(isCallPopout('https://web.whatsapp.com/web.whatsapp.com'));
+  assert.ok(!isCallPopout('https://web.whatsapp.com/'));
+  assert.ok(!isCallPopout('https://web.whatsapp.com/call/popout/../../x'));
+  assert.ok(!isCallPopout('https://evil.org/call/popout'));
+  assert.ok(!isCallPopout('about:blank'));
+  assert.ok(!isCallPopout(''));
+});
+
+test('wantsGpu goes by screen size unless told otherwise', () => {
+  assert.equal(wantsGpu({}, undefined), false); // first start: size not known yet
+  assert.equal(wantsGpu({}, 1920 * 1080), false);
+  assert.equal(wantsGpu({}, 2560 * 1440), false);
+  assert.equal(wantsGpu({}, 3840 * 2160), true);
+  assert.equal(wantsGpu({ WALITE_GPU: '1' }, 0), true);
+  assert.equal(wantsGpu({ WALITE_GPU: '0' }, 3840 * 2160), false);
+  assert.equal(wantsGpu({ WALITE_NO_GPU: '1' }, 3840 * 2160), false);
+  assert.equal(wantsGpu({ WALITE_GPU: '' }, 3840 * 2160), true);
+  assert.equal(wantsGpu({}, 'garbage'), false);
 });
 
 test('isSafeExternal allows only http(s), mailto and tel', () => {

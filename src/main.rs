@@ -6,6 +6,7 @@
 mod tray;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -25,9 +26,6 @@ use webkit2gtk::{
 
 const APP_ID: &str = "az.walite.WaLite";
 const HOME_URL: &str = "https://web.whatsapp.com/";
-// WhatsApp Web refuses unknown browsers; present a current Chrome on Linux.
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
-     (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36";
 
 /// Web-process memory limit in MB (WebKit starts releasing caches and running
 /// GC well below this). Override with WALITE_MEM_LIMIT=<MB>.
@@ -38,6 +36,9 @@ const DEFAULT_MEM_LIMIT_MB: u32 = 1200;
 /// While the window is hidden, drop WebKit's in-memory resource cache (decoded
 /// images, scripts) this often. The disk cache is kept, so nothing is re-downloaded.
 const HIDDEN_CACHE_CLEAR_SECS: u32 = 60;
+/// Started in the tray (WALITE_HIDDEN) but no panel shows the icon after this long:
+/// show the window, or nothing on the desktop could.
+const TRAY_WAIT_SECS: u32 = 60;
 const DEFAULT_SIZE: (i32, i32) = (1100, 760);
 const ZOOM_RANGE: (f64, f64) = (0.5, 3.0);
 
@@ -121,21 +122,51 @@ fn build_context() -> WebContext {
         ctx.initialize_notification_permissions(&[&origin], &[]);
     });
 
-    ctx.connect_download_started(|_, download| {
-        download.connect_decide_destination(|d, suggested| {
-            let dir = glib::user_special_dir(glib::UserDirectory::Downloads)
-                .unwrap_or_else(glib::home_dir);
-            d.set_destination(&unique_path(&dir, suggested).to_string_lossy());
-            true
+    // Names handed out in this run: two downloads that start together must not both
+    // find the same name free.
+    let taken = Rc::new(RefCell::new(HashSet::<PathBuf>::new()));
+    ctx.connect_download_started(move |_, download| {
+        let saved = Rc::new(RefCell::new(None::<PathBuf>));
+        download.connect_decide_destination({
+            let (saved, taken) = (saved.clone(), taken.clone());
+            move |d, suggested| {
+                let dir = glib::user_special_dir(glib::UserDirectory::Downloads)
+                    .unwrap_or_else(glib::home_dir);
+                let mut taken = taken.borrow_mut();
+                let path = unique_path(&dir, suggested, |p| taken.contains(p) || p.exists());
+                taken.insert(path.clone());
+                d.set_destination(&path.to_string_lossy());
+                saved.replace(Some(path));
+                true
+            }
+        });
+        // Emitted after "failed" too, but then the destination is already gone.
+        let taken = taken.clone();
+        download.connect_finished(move |_| {
+            let Some(path) = saved.take() else { return };
+            taken.borrow_mut().remove(&path);
+            if path.exists() {
+                notify_downloaded(&path);
+            }
         });
     });
     ctx
 }
 
-/// A path in `dir` for `suggested` that does not overwrite an existing file:
-/// "a.pdf", then "a (1).pdf", "a (2).pdf", ... Only the file name is used, so a
-/// suggested name cannot escape `dir`.
-fn unique_path(dir: &Path, suggested: &str) -> PathBuf {
+/// WhatsApp says nothing when a file is saved (in a browser, the browser does), so
+/// tell where it went. The fixed id makes a newer notification replace the last one.
+fn notify_downloaded(path: &Path) {
+    let Some(app) = gio::Application::default() else { return };
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let n = gio::Notification::new(&format!("Downloaded {name}"));
+    n.set_body(path.parent().map(|d| d.to_string_lossy()).as_deref());
+    app.send_notification(Some("download"), &n);
+}
+
+/// A path in `dir` for `suggested` that is not taken yet: "a.pdf", then
+/// "a (1).pdf", "a (2).pdf", ... Only the file name is used, so a suggested name
+/// cannot escape `dir`.
+fn unique_path(dir: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
     let name = Path::new(suggested)
         .file_name()
         .and_then(|n| n.to_str())
@@ -147,7 +178,7 @@ fn unique_path(dir: &Path, suggested: &str) -> PathBuf {
     };
     let mut path = dir.join(name);
     let mut i = 1;
-    while path.exists() {
+    while taken(&path) {
         path = dir.join(format!("{stem} ({i}){ext}"));
         i += 1;
     }
@@ -164,13 +195,16 @@ fn extension_dir() -> Option<PathBuf> {
         .find(|d| d.join(LIB).is_file())
 }
 
+/// Only WhatsApp Web itself: other WhatsApp sites (faq., www., ...) open in the
+/// browser, because the window has no back button to return from them.
 fn is_whatsapp(uri: &str) -> bool {
-    let rest = match uri.split_once("://") {
-        Some(("https", rest)) => rest,
-        _ => return uri.starts_with("blob:") || uri.starts_with("about:") || uri.starts_with("data:"),
-    };
-    let host = rest.split(['/', ':', '?', '#']).next().unwrap_or("");
-    host == "whatsapp.com" || host.ends_with(".whatsapp.com") || host.ends_with(".whatsapp.net")
+    uri.strip_prefix("https://web.whatsapp.com")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
+}
+
+/// Links the page may follow by itself (blob: and data: are its own files).
+fn stays_in_window(uri: &str) -> bool {
+    is_whatsapp(uri) || ["blob:", "about:", "data:"].iter().any(|s| uri.starts_with(s))
 }
 
 /// Schemes that may be handed to the desktop. Chat content is untrusted, so
@@ -193,7 +227,15 @@ fn open_external(uri: &str) {
 fn build_webview(ctx: &WebContext) -> WebView {
     let webview = WebView::with_context(ctx);
     if let Some(s) = WebViewExt::settings(&webview) {
-        s.set_user_agent(Some(USER_AGENT));
+        // WebKit has a built-in quirk for whatsapp.com that reports Safari on a Mac
+        // and overrides any user agent set here. Keep it: WhatsApp then uses the
+        // code it tests on WebKit. Without the quirk the page sees Safari on Linux,
+        // which WhatsApp accepts but has a broken shortcut table for: a plain "N"
+        // typed in a message would open a new chat.
+        if let Ok(ua) = std::env::var("WALITE_USER_AGENT") {
+            s.set_enable_site_specific_quirks(false);
+            s.set_user_agent(Some(&ua));
+        }
         s.set_enable_page_cache(false);
         s.set_enable_back_forward_navigation_gestures(false);
         s.set_enable_html5_local_storage(true);
@@ -212,12 +254,12 @@ fn build_webview(ctx: &WebContext) -> WebView {
         });
     }
 
-    webview.connect_permission_request(|_, req| {
-        // Only web.whatsapp.com is ever loaded (other links open externally),
-        // so mic/camera for voice notes and calls can be granted here.
-        if req.is::<NotificationPermissionRequest>()
-            || req.is::<UserMediaPermissionRequest>()
-            || req.is::<DeviceInfoPermissionRequest>()
+    webview.connect_permission_request(|wv, req| {
+        // Microphone, camera and notifications, for WhatsApp Web only.
+        if wv.uri().is_some_and(|u| is_whatsapp(&u))
+            && (req.is::<NotificationPermissionRequest>()
+                || req.is::<UserMediaPermissionRequest>()
+                || req.is::<DeviceInfoPermissionRequest>())
         {
             req.allow();
         } else {
@@ -233,8 +275,13 @@ fn build_webview(ctx: &WebContext) -> WebView {
             };
             let Some(action) = nav.navigation_action() else { return false };
             let Some(uri) = action.request().and_then(|r| r.uri()) else { return false };
+            // A file dropped outside the chat would replace WhatsApp with the file.
+            if uri.starts_with("file:") {
+                decision.ignore();
+                return true;
+            }
             let user_link = action.navigation_type() == NavigationType::LinkClicked;
-            if kind == PolicyDecisionType::NewWindowAction || (user_link && !is_whatsapp(&uri)) {
+            if kind == PolicyDecisionType::NewWindowAction || (user_link && !stays_in_window(&uri)) {
                 if !uri.starts_with("blob:") {
                     open_external(&uri);
                 }
@@ -368,11 +415,8 @@ fn build_ui(app: &gtk::Application) {
 
     let (tx, rx) = async_channel::unbounded::<Cmd>();
     let tray = tray::spawn(tx);
-    let has_tray = tray.is_some();
-    if has_tray {
-        // Keep the app alive while the window is hidden in the tray.
-        std::mem::forget(app.hold());
-    }
+    // Keep the app alive while the window is hidden in the tray.
+    std::mem::forget(app.hold());
 
     // Unread counter from the page title "(3) WhatsApp".
     {
@@ -386,9 +430,7 @@ fn build_ui(app: &gtk::Application) {
                 last.set(n);
                 window.set_title(if n > 0 { &title } else { "WhatsApp" });
                 window.set_icon(Some(&tray::app_pixbuf(n)));
-                if let Some(t) = &tray {
-                    t.update(|t| t.unread = n);
-                }
+                tray.set_unread(n);
             }
         });
     }
@@ -403,23 +445,41 @@ fn build_ui(app: &gtk::Application) {
     }
 
     // Close → hide to tray (keeps receiving messages). Without a tray, quit.
-    window.connect_delete_event(move |w, _| {
-        save_state();
-        if has_tray {
-            w.hide();
+    window.connect_delete_event({
+        let (app, tray) = (app.clone(), tray.clone());
+        move |w, _| {
+            save_state();
+            if tray.is_shown() {
+                w.hide();
+            } else {
+                app.quit();
+            }
             glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
         }
     });
 
-    // Ctrl+Q quits, Ctrl+R reloads, Ctrl +/-/0 zoom.
+    // Ctrl+Q quits, Ctrl+R reloads, Ctrl +/-/0 and Ctrl+wheel zoom.
+    webview.add_events(gdk::EventMask::SCROLL_MASK | gdk::EventMask::SMOOTH_SCROLL_MASK);
+    webview.connect_scroll_event(|wv, ev| {
+        if !ev.state().contains(gdk::ModifierType::CONTROL_MASK) {
+            return glib::Propagation::Proceed;
+        }
+        let steps = match ev.direction() {
+            gdk::ScrollDirection::Up => 1.0,
+            gdk::ScrollDirection::Down => -1.0,
+            _ => -ev.delta().1,
+        };
+        wv.set_zoom_level((wv.zoom_level() + 0.1 * steps).clamp(ZOOM_RANGE.0, ZOOM_RANGE.1));
+        glib::Propagation::Stop
+    });
     {
         let app = app.clone();
         let webview = webview.clone();
         window.connect_key_press_event(move |_, ev| {
             use gdk::keys::constants as k;
-            if !ev.state().contains(gdk::ModifierType::CONTROL_MASK) {
+            // Ctrl+Alt+... are WhatsApp's own shortcuts.
+            let mods = ev.state() & (gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::MOD1_MASK);
+            if mods != gdk::ModifierType::CONTROL_MASK {
                 return glib::Propagation::Proceed;
             }
             let key = ev.keyval();
@@ -427,7 +487,11 @@ fn build_ui(app: &gtk::Application) {
             if key == k::q || key == k::Q {
                 app.quit();
             } else if key == k::r || key == k::R {
-                webview.reload();
+                if webview.uri().is_some_and(|u| is_whatsapp(&u)) {
+                    webview.reload();
+                } else {
+                    webview.load_uri(HOME_URL); // e.g. redirected away from WhatsApp Web
+                }
             } else if key == k::plus || key == k::equal || key == k::KP_Add {
                 zoom(webview.zoom_level() + 0.1);
             } else if key == k::minus || key == k::KP_Subtract {
@@ -456,8 +520,14 @@ fn build_ui(app: &gtk::Application) {
     }
 
     webview.load_uri(HOME_URL);
-    if has_tray && env_flag("WALITE_HIDDEN") {
+    if env_flag("WALITE_HIDDEN") {
         webview.show();
+        let window = window.clone();
+        glib::timeout_add_seconds_local_once(TRAY_WAIT_SECS, move || {
+            if !tray.is_shown() && !window.is_visible() {
+                present(&window);
+            }
+        });
     } else {
         window.show_all();
     }
@@ -603,10 +673,17 @@ mod tests {
 
     #[test]
     fn whatsapp_hosts() {
+        assert!(is_whatsapp("https://web.whatsapp.com"));
         assert!(is_whatsapp("https://web.whatsapp.com/"));
-        assert!(is_whatsapp("https://whatsapp.com"));
-        assert!(is_whatsapp("https://mmg.whatsapp.net/v/t62"));
-        assert!(is_whatsapp("blob:https://web.whatsapp.com/1234"));
+        assert!(is_whatsapp("https://web.whatsapp.com/?x=1#y"));
+        assert!(!is_whatsapp("https://faq.whatsapp.com/"));
+        assert!(!is_whatsapp("https://web.whatsapp.com:8443/"));
+        assert!(!is_whatsapp("https://web.whatsapp.com@evil.org/"));
+        assert!(!is_whatsapp("blob:https://web.whatsapp.com/1234"));
+        assert!(stays_in_window("https://web.whatsapp.com/"));
+        assert!(stays_in_window("blob:https://web.whatsapp.com/1234"));
+        assert!(!stays_in_window("https://faq.whatsapp.com/"));
+        assert!(!stays_in_window("file:///etc/passwd"));
         assert!(!is_whatsapp("http://web.whatsapp.com/"));
         assert!(!is_whatsapp("https://evilwhatsapp.com/"));
         assert!(!is_whatsapp("https://web.whatsapp.com.evil.org/"));
@@ -629,14 +706,18 @@ mod tests {
     fn downloads_never_overwrite_or_escape() {
         let dir = std::env::temp_dir().join(format!("walite-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a.pdf"));
+        let unique = |dir: &Path, name: &str| unique_path(dir, name, Path::exists);
+        assert_eq!(unique(&dir, "a.pdf"), dir.join("a.pdf"));
         std::fs::write(dir.join("a.pdf"), b"").unwrap();
-        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (1).pdf"));
+        assert_eq!(unique(&dir, "a.pdf"), dir.join("a (1).pdf"));
         std::fs::write(dir.join("a (1).pdf"), b"").unwrap();
-        assert_eq!(unique_path(&dir, "a.pdf"), dir.join("a (2).pdf"));
-        assert_eq!(unique_path(&dir, "../../etc/passwd"), dir.join("passwd"));
-        assert_eq!(unique_path(&dir, ".."), dir.join("whatsapp-download"));
-        assert_eq!(unique_path(&dir, ".bashrc"), dir.join(".bashrc"));
+        assert_eq!(unique(&dir, "a.pdf"), dir.join("a (2).pdf"));
+        assert_eq!(unique(&dir, "../../etc/passwd"), dir.join("passwd"));
+        assert_eq!(unique(&dir, ".."), dir.join("whatsapp-download"));
+        assert_eq!(unique(&dir, ".bashrc"), dir.join(".bashrc"));
+        // a name given to a download that is still running counts as taken
+        let running = dir.join("b.jpg");
+        assert_eq!(unique_path(&dir, "b.jpg", |p| p == running), dir.join("b (1).jpg"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -13,6 +13,10 @@ webFrame.executeJavaScript(`(() => {
   W.prototype = N.prototype;
   W.requestPermission = N.requestPermission.bind(N);
   Object.defineProperty(W, 'permission', { get: () => N.permission });
+  // 0 action buttons is deliberate: with 2 or more WhatsApp shows incoming calls
+  // through its service worker (registration.showNotification), which Electron
+  // never displays, and the call would be missed.
+  Object.defineProperty(W, 'maxActions', { get: () => 0 });
   W.__walite = true;
   window.Notification = W;
 })()`);
@@ -55,6 +59,8 @@ function onVis() {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
+  // The call window shares this renderer; only the main page decides.
+  if (window.opener) return;
   document.addEventListener('visibilitychange', onVis);
   onVis();
 });

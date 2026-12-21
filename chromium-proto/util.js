@@ -3,14 +3,33 @@
 const fs = require('fs');
 const path = require('path');
 
-// Only WhatsApp itself may be loaded in the window or ask for permissions.
+// Only WhatsApp Web itself may be loaded in the window or ask for permissions.
+// Other WhatsApp sites (faq., www., ...) open in the browser: the window has no
+// back button to return from them.
 function isWhatsApp(url) {
   try {
-    const u = new URL(url);
-    return u.protocol === 'https:' && (u.hostname === 'whatsapp.com' || u.hostname.endsWith('.whatsapp.com'));
+    return new URL(url).origin === 'https://web.whatsapp.com';
   } catch (_) {
     return false;
   }
+}
+
+// The separate call window WhatsApp opens ("pop out"). It loads /call/popout, or
+// location.hostname as a relative URL while its service worker isn't running yet
+// (WAWebVoipUiManager.getPopoutWindowUrl).
+function isCallPopout(url) {
+  return isWhatsApp(url) && /^\/(call\/popout|web\.whatsapp\.com)\/?$/.test(new URL(url).pathname);
+}
+
+// Whether to render on the GPU. Software rendering uses less memory and measured
+// 60 fps up to 2560x1440, but only 43 fps scrolling and 17 fps full-screen video
+// at 3840x2160. So screens above 6 million pixels get the GPU, and WALITE_GPU=1/0
+// (or WALITE_NO_GPU=1) decides otherwise.
+function wantsGpu(env, displayPixels) {
+  const on = (v) => ['1', 'true', 'yes'].includes(String(v || '').toLowerCase());
+  if (on(env.WALITE_NO_GPU)) return false;
+  if (env.WALITE_GPU) return on(env.WALITE_GPU);
+  return Number(displayPixels) > 6e6;
 }
 
 // Chat content is untrusted: only these schemes may be handed to xdg-open,
@@ -56,4 +75,6 @@ function nextCrashDelay(state, now) {
   return recent ? Math.min(Math.max(state.delay * 2, 1000), 60000) : 1000;
 }
 
-module.exports = { isWhatsApp, isSafeExternal, uniquePath, restoreBounds, unreadFromTitle, nextCrashDelay };
+module.exports = {
+  isWhatsApp, isCallPopout, wantsGpu, isSafeExternal, uniquePath, restoreBounds, unreadFromTitle, nextCrashDelay,
+};

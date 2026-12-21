@@ -1,5 +1,8 @@
 //! StatusNotifierItem tray icon (pure Rust D-Bus, no libappindicator).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use gtk::gdk_pixbuf::{Colorspace, Pixbuf};
 use gtk::glib;
 use ksni::blocking::{Handle, TrayMethods};
@@ -11,6 +14,7 @@ const SIZE: i32 = 32;
 pub struct WaTray {
     pub unread: u32,
     tx: async_channel::Sender<Cmd>,
+    online: Arc<AtomicBool>,
 }
 
 impl WaTray {
@@ -40,6 +44,14 @@ impl ksni::Tray for WaTray {
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip { title: self.title(), ..Default::default() }
     }
+    fn watcher_online(&self) {
+        self.online.store(true, Ordering::Relaxed);
+    }
+    fn watcher_offline(&self, reason: ksni::OfflineReason) -> bool {
+        self.online.store(false, Ordering::Relaxed);
+        eprintln!("walite: no tray service ({reason:?}); waiting for one");
+        true // keep running and register when a panel (re)starts
+    }
     fn activate(&mut self, _x: i32, _y: i32) {
         self.send(Cmd::Toggle);
     }
@@ -64,14 +76,41 @@ impl ksni::Tray for WaTray {
     }
 }
 
-pub fn spawn(tx: async_channel::Sender<Cmd>) -> Option<Handle<WaTray>> {
-    match (WaTray { unread: 0, tx }).spawn() {
+/// The tray icon and whether a panel is showing it right now.
+#[derive(Clone)]
+pub struct Tray {
+    handle: Option<Handle<WaTray>>,
+    online: Arc<AtomicBool>,
+}
+
+impl Tray {
+    /// False without a tray service: the window must then not be hidden, because
+    /// nothing on the desktop could bring it back.
+    pub fn is_shown(&self) -> bool {
+        self.online.load(Ordering::Relaxed)
+    }
+
+    pub fn set_unread(&self, n: u32) {
+        if let Some(h) = &self.handle {
+            h.update(|t| t.unread = n);
+        }
+    }
+}
+
+/// Starts the tray icon. The panel may start after WaLite (autostart at login) or
+/// restart later, so a missing tray service is waited for, not treated as an error.
+pub fn spawn(tx: async_channel::Sender<Cmd>) -> Tray {
+    let online = Arc::new(AtomicBool::new(true));
+    let tray = WaTray { unread: 0, tx, online: online.clone() };
+    let handle = match tray.assume_sni_available(true).spawn() {
         Ok(h) => Some(h),
         Err(e) => {
             eprintln!("walite: tray unavailable ({e}); closing the window will quit");
+            online.store(false, Ordering::Relaxed);
             None
         }
-    }
+    };
+    Tray { handle, online }
 }
 
 /// Green round icon with a white chat bubble; red dot when there are unread messages.
