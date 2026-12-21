@@ -22,9 +22,9 @@ Most Linux WhatsApp wrappers ship a full browser engine plus a scripting runtime
 - 🧠 **About half the RAM** of a typical wrapper while you use it
 - 📞 **Voice & video calls** work in the main app
 - 🛡️ **No ban risk from unofficial clients.** It loads the official `web.whatsapp.com`; there is no reverse-engineered protocol and no automation
-- ⚡ **Fast while visible, frugal while hidden.** Full JIT and GPU when you use it; memory is reclaimed only while it sits in the tray
+- ⚡ **Fast while visible, frugal while hidden.** Full JIT when you use it; memory is reclaimed only while it sits in the tray
 - 🔔 Native desktop notifications. Clicking one brings the window up
-- 🔁 Self-healing: retries with backoff when started offline, reloads after a renderer crash
+- 🔁 Self-healing: retries with backoff when started offline, reloads after a renderer crash (backing off 1 s → 60 s if it keeps crashing, so a broken driver can't spin the CPU)
 - 🪟 Remembers window size, maximized state and zoom
 - 🔴 Unread counter on the tray icon and as a badge
 - 🪶 Tiny footprint: the main app is a few KB of JavaScript on your distro's shared Chromium runtime, and the lite app is a ~1.7 MB Rust binary
@@ -87,14 +87,14 @@ Launch **WaLite** from your app menu, or run `walite`. Scan the QR code once wit
 
 **`walite` (main)**
 - `WALITE_HIDDEN=1`: start in the tray
-- `WALITE_NO_GPU=1`: disable GPU acceleration (uses less RAM, scrolls less smoothly)
+- `WALITE_GPU=1`: enable GPU acceleration. Off by default since 0.5.0: software rendering measured about 40 MB less (see *Measured memory*); turn it on if scrolling feels slow on a large screen
 - `WALITE_NO_CALL_FLAG=1`: don't force-enable web calling (see *How it works*); you get calls only if WhatsApp has enabled them for your account
 - `WALITE_NO_UA_HINTS=1`: don't override Client Hints (`navigator.userAgentData`) to report Google Chrome
 - `WALITE_SPELLCHECK=1`: enable spell checking with suggestions in the right-click menu (off by default: hunspell in the renderer costs RAM)
 
 **`walite-lite`**
 - `WALITE_MEM_LIMIT=<MB>`: web-process memory pressure limit (default `1200`, accepted range 400–16384)
-- `WALITE_GPU=1`: enable GPU acceleration (about +200 MB)
+- `WALITE_GPU=1`: enable GPU acceleration (about +200 MB). Without it the WebKit DMA-BUF renderer is also turned off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, about 15 MB less), unless you set that variable yourself
 - `WALITE_WEBGL=1`: enable WebGL (off by default; WhatsApp does not need it)
 - `WALITE_NO_CALLS=1`: disable WebRTC
 - `WALITE_NO_BG_GC=1`: disable background reclaim (the JS GC and the memory-cache clearing while hidden)
@@ -108,22 +108,41 @@ Data lives in `~/.local/share/walite-chromium` (main) and `~/.local/share/walite
 ```mermaid
 flowchart LR
     U([You]) --> W[walite window]
-    W -- visible --> F[Full JIT + GPU<br/>max smoothness]
+    W -- visible --> F[Full JIT<br/>software rendering]
     W -- hidden in tray --> G[Full GC + cache clear<br/>every 60 s]
     W --> T[Tray icon<br/>unread dot + badge]
     W --> N[Desktop notifications]
     W --> WA[(web.whatsapp.com<br/>official client)]
 ```
 
-- **Main app** (`chromium-proto/`): a single renderer process with site-isolation extras and spare renderers turned off, unused Chromium features (media keys, translate, background networking, …) disabled, spell checking off, and a roomy V8 heap so the UI doesn't stall on GC. A preload script runs a full GC and drops the renderer's memory cache only while the page is hidden; both timers stop the moment the window is shown. Only `*.whatsapp.com` may ask for mic/camera/notifications; any other link opens in your browser (`http(s)`, `mailto`, `tel` only).
+- **Main app** (`chromium-proto/`): a single page renderer with site-isolation extras and spare renderers turned off, software rendering, unused Chromium features (media keys, translate, background networking, …) disabled, spell checking off, and a roomy V8 heap so the UI doesn't stall on GC. A preload script runs a full GC and drops the renderer's memory cache only while the page is hidden; both timers stop the moment the window is shown. Only `*.whatsapp.com` may ask for mic/camera/notifications; any other link opens in your browser (`http(s)`, `mailto`, `tel` only).
 - **Calls**: WhatsApp Web shows the call buttons only when the server-sent experiment flag `enable_web_calling` is on, and it is still rolling out per account (the official Windows app is always enabled). `walite` reports that one flag as `true` on the client side. It does not touch the protocol or any other setting, but it is a local change to WhatsApp Web's behaviour: calls may break if WhatsApp changes its code, and you use it at your own risk. Set `WALITE_NO_CALL_FLAG=1` to turn it off.
-- **Lite app** (`src/`, `ext/`): GTK3 + WebKitGTK in Rust, with a document-viewer cache model, tuned memory-pressure thresholds and a pure-Rust StatusNotifier tray (`ksni`). A tiny WebKit web-process extension (`libwalite_ext.so`) forces a full JavaScriptCore GC while the window is hidden, and the app clears WebKit's in-memory resource cache every minute while hidden (the disk cache is kept, so nothing is downloaded again). WebGL is off.
+- **Lite app** (`src/`, `ext/`): GTK3 + WebKitGTK in Rust, with a document-viewer cache model, tuned memory-pressure thresholds and a pure-Rust StatusNotifier tray (`ksni`). A tiny WebKit web-process extension (`libwalite_ext.so`) forces a full JavaScriptCore GC while the window is hidden, and the app clears WebKit's in-memory resource cache every minute while hidden (the disk cache is kept, so nothing is downloaded again). WebGL and WebKit's DMA-BUF renderer are off unless `WALITE_GPU=1`.
+- **Crash recovery**: both apps reload WhatsApp when the page's process dies, after 1 s the first time and twice as long after each crash that follows within a minute (up to 60 s), so a driver or engine bug that crashes on every load costs a reload a minute instead of a busy loop.
+
+## 📏 Measure it yourself
+
+```bash
+python3 bench/mem.py                  # PSS, heap and CPU time of every walite / walite-lite process
+python3 bench/mem.py --json           # the same as one JSON line, for scripts
+```
+
+`bench/scenario.sh` runs one flavour on a private headless display (Xvfb + openbox + a tray watcher), hides and shows it through the real tray click, and appends a JSON line per sample; `bench/summarize.py` turns those lines into medians and the CPU used while hidden. Run one app at a time: shared library pages are split between every process that maps them, so two copies of Electron or WebKit running side by side each look smaller than they are.
+
+```bash
+# PROFILE becomes $HOME for the run: an empty directory measures the QR login page,
+# a copy of your ~/.local/share/walite* data measures your own account
+PROFILE=/tmp/wa-bench bench/scenario.sh lite results.jsonl my-change
+PROFILE=/tmp/wa-bench ELECTRON=electron41 bench/scenario.sh electron results.jsonl my-change
+python3 bench/summarize.py results.jsonl --procs
+```
 
 ## 🛠️ Build from source
 
 ```bash
 cargo build --release --workspace     # walite-lite + its WebKit extension
-cargo test --workspace                # unit tests
+cargo test --workspace                # Rust unit tests
+node --test tests/js/*.test.js        # JavaScript unit tests
 electron41 chromium-proto             # run the main app straight from the repo
 ```
 

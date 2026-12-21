@@ -5,7 +5,7 @@
 
 mod tray;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -504,12 +504,35 @@ fn install_recovery(webview: &WebView) {
             delay.set(FIRST_RETRY_SECS);
         }
     });
-    webview.connect_web_process_terminated(|wv, reason| {
-        if reason != WebProcessTerminationReason::TerminatedByApi {
-            eprintln!("walite: web process terminated ({reason:?}); reloading");
-            wv.load_uri(HOME_URL);
+    let crash_backoff = RefCell::new(CrashBackoff::default());
+    webview.connect_web_process_terminated(move |wv, reason| {
+        if reason == WebProcessTerminationReason::TerminatedByApi {
+            return;
         }
+        let secs = crash_backoff.borrow_mut().next_delay(std::time::Instant::now());
+        eprintln!("walite: web process terminated ({reason:?}); reloading in {secs} s");
+        let wv = wv.clone();
+        glib::timeout_add_seconds_local_once(secs, move || wv.load_uri(HOME_URL));
     });
+}
+
+/// Delay before reloading after a crash. A crash that keeps coming back right
+/// after each reload (e.g. a WebKit bug hit by the page) must not turn into a
+/// busy crash/reload loop: crashes less than a minute apart double the delay,
+/// 1 s up to 60 s; a quiet minute resets it.
+#[derive(Default)]
+struct CrashBackoff {
+    last: Option<std::time::Instant>,
+    delay: u32,
+}
+
+impl CrashBackoff {
+    fn next_delay(&mut self, now: std::time::Instant) -> u32 {
+        let recent = self.last.is_some_and(|t| now.duration_since(t).as_secs() < 60);
+        self.delay = if recent { (self.delay * 2).clamp(1, 60) } else { 1 };
+        self.last = Some(now);
+        self.delay
+    }
 }
 
 /// While the window is hidden, periodically drop the web process's in-memory
@@ -535,7 +558,25 @@ fn install_hidden_cache_clear(ctx: &WebContext, window: &gtk::ApplicationWindow)
     });
 }
 
+/// Memory tuning that WebKit reads from the environment. It is set before GTK
+/// or WebKit start any thread or child process (the web and network processes
+/// inherit it). A value the user already exported always wins.
+fn tune_environment() {
+    fn set_default(key: &str, value: &str) {
+        if std::env::var_os(key).is_none() {
+            std::env::set_var(key, value);
+        }
+    }
+    if !env_flag("WALITE_GPU") {
+        // The DMA-BUF renderer only serves accelerated compositing, which is off
+        // without WALITE_GPU. Skipping it keeps GBM/EGL buffer state out of the
+        // UI process (measured: about -15 MB).
+        set_default("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+    }
+}
+
 fn main() -> glib::ExitCode {
+    tune_environment();
     let app = gtk::Application::new(Some(APP_ID), gio::ApplicationFlags::empty());
     app.connect_activate(|app| match app.windows().first() {
         Some(w) => {
@@ -597,6 +638,18 @@ mod tests {
         assert_eq!(unique_path(&dir, ".."), dir.join("whatsapp-download"));
         assert_eq!(unique_path(&dir, ".bashrc"), dir.join(".bashrc"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn crash_backoff_doubles_then_resets() {
+        use std::time::{Duration, Instant};
+        let mut b = CrashBackoff::default();
+        let t0 = Instant::now();
+        let delays: Vec<u32> =
+            (0..9).map(|i| b.next_delay(t0 + Duration::from_secs(i * 10))).collect();
+        assert_eq!(delays, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        // a crash after a quiet minute starts over
+        assert_eq!(b.next_delay(t0 + Duration::from_secs(80 + 61)), 1);
     }
 
     #[test]

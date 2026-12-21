@@ -3,6 +3,7 @@
 const { app, BrowserWindow, Menu, Tray, clipboard, ipcMain, nativeImage, screen, session, shell } = require('electron');
 const fs = require('fs');
 const path = require('path');
+const { isWhatsApp, isSafeExternal, uniquePath, restoreBounds, unreadFromTitle, nextCrashDelay } = require('./util');
 
 const HOME_URL = 'https://web.whatsapp.com/';
 const env = (name) => ['1', 'true', 'yes'].includes(String(process.env[name] || '').toLowerCase());
@@ -30,7 +31,9 @@ sw('disable-background-networking');
 // caused GC stalls). RAM is reclaimed only while hidden (see preload.js).
 // --expose-gc lets preload trigger that background GC.
 sw('js-flags', '--max-old-space-size=1024 --expose-gc');
-if (env('WALITE_NO_GPU')) {
+// Software rendering by default, like walite-lite: measured ~45 MB less (GPU
+// process without GL/driver state). WALITE_GPU=1 turns GPU acceleration on.
+if (!env('WALITE_GPU') || env('WALITE_NO_GPU')) {
   sw('disable-gpu');
   // Without this Chromium still loads SwiftShader (software WebGL) into the GPU process.
   sw('disable-software-rasterizer');
@@ -134,31 +137,12 @@ let tray = null;
 let quitting = false;
 let win = null;
 
-// Only WhatsApp itself may be loaded in the window or ask for permissions.
-function isWhatsApp(url) {
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:' && (u.hostname === 'whatsapp.com' || u.hostname.endsWith('.whatsapp.com'));
-  } catch (_) {
-    return false;
-  }
-}
-
-// Chat content is untrusted: never hand file:, custom or app schemes to xdg-open.
 function openExternal(url) {
-  if (/^(https?:|mailto:|tel:)/i.test(url)) {
+  if (isSafeExternal(url)) {
     shell.openExternal(url).catch((e) => console.error('walite: cannot open', url, e.message));
+  } else {
+    console.error('walite: refusing to open', url);
   }
-}
-
-// Never overwrite an existing download: "a.pdf" -> "a (1).pdf".
-function uniquePath(dir, name) {
-  const base = path.basename(name || 'whatsapp-download');
-  const ext = path.extname(base);
-  const stem = base.slice(0, base.length - ext.length);
-  let p = path.join(dir, base);
-  for (let i = 1; fs.existsSync(p); i++) p = path.join(dir, `${stem} (${i})${ext}`);
-  return p;
 }
 
 // Window size/position/zoom, restored on the next start.
@@ -228,6 +212,21 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.whenReady().then(() => {
+    // Benchmarking aid (bench/mem.py --metrics FILE): every 5 s write each
+    // process's pid and type, so zygote-forked children can be told apart.
+    if (process.env.WALITE_METRICS) {
+      const out = process.env.WALITE_METRICS;
+      setInterval(() => {
+        const pagePid = win && !win.isDestroyed() ? win.webContents.getOSProcessId() : 0;
+        const workers = Object.keys(session.defaultSession.serviceWorkers.getAllRunning()).length;
+        const m = app.getAppMetrics().map(({ pid, type, serviceName, name }) => ({
+          pid, type, serviceName, name,
+          role: pid === pagePid ? 'page' : type === 'Tab' ? `other (${workers} service workers running)` : undefined,
+        }));
+        fs.writeFile(out, JSON.stringify(m), () => {});
+      }, 5000).unref();
+    }
+
     const ses = session.defaultSession;
     const spellcheck = env('WALITE_SPELLCHECK');
     // Off by default: the hunspell dictionaries cost RAM and are downloaded on start.
@@ -243,14 +242,8 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     const state = loadState();
-    const b = state.bounds || {};
-    const ok = ['x', 'y', 'width', 'height'].every((k) => Number.isFinite(b[k])) && b.width >= 300 && b.height >= 300;
-    // Ignore a saved position that is no longer on any monitor.
-    const onScreen = ok && screen.getAllDisplays().some(({ workArea: a }) =>
-      b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y);
     win = new BrowserWindow({
-      width: ok ? b.width : 1100, height: ok ? b.height : 760,
-      ...(onScreen ? { x: b.x, y: b.y } : {}),
+      ...restoreBounds(state.bounds, screen.getAllDisplays().map((d) => d.workArea)),
       title: 'WhatsApp',
       backgroundColor: '#111b21', // no white flash before WhatsApp paints
       icon: ASSETS ? path.join(ASSETS, 'logo-256.png') : undefined,
@@ -293,7 +286,7 @@ if (!app.requestSingleInstanceLock()) {
         items.push({ label: 'Add to dictionary', click: () => ses.addWordToSpellCheckerDictionary(p.misspelledWord) });
         items.push({ type: 'separator' });
       }
-      if (p.linkURL && /^(https?:|mailto:|tel:)/i.test(p.linkURL)) {
+      if (p.linkURL && isSafeExternal(p.linkURL)) {
         items.push({ label: 'Open link in browser', click: () => openExternal(p.linkURL) });
         items.push({ label: 'Copy link', click: () => clipboard.writeText(p.linkURL) });
         items.push({ type: 'separator' });
@@ -370,8 +363,7 @@ if (!app.requestSingleInstanceLock()) {
     let currentUnreadCount = 0;
     win.on('page-title-updated', (event, title) => {
       event.preventDefault();
-      const match = title.match(/\((\d+)\)/);
-      const unreadCount = match ? parseInt(match[1], 10) : 0;
+      const unreadCount = unreadFromTitle(title);
       const newTitle = unreadCount > 0 ? `(${unreadCount}) WhatsApp` : 'WhatsApp';
       win.setTitle(newTitle);
 
@@ -455,10 +447,14 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     // Renderer crashed or was OOM-killed: start over (re-injects the CDP hooks).
+    // Crashes less than a minute apart double the delay (1 s up to 60 s), so a
+    // crash that comes back right after each reload is not a busy loop.
+    const crashes = { last: 0, delay: 0 };
     wc.on('render-process-gone', (_e, details) => {
       if (details.reason === 'clean-exit') return;
-      console.error('walite: renderer gone:', details.reason);
-      setTimeout(boot, 1000);
+      crashes.delay = nextCrashDelay(crashes, Date.now());
+      console.error(`walite: renderer gone (${details.reason}); reloading in ${crashes.delay / 1000} s`);
+      setTimeout(boot, crashes.delay);
     });
 
     boot();

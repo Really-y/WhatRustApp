@@ -32,5 +32,9 @@ jobs:
           node-version: 22
       - name: Syntax check
         run: for f in chromium-proto/*.js; do node --check "$f"; done
-      - name: Shell check
-        run: bash -n install.sh && shellcheck install.sh
+      - name: Unit tests
+        run: node --test tests/js/*.test.js
+      - name: Shell and Python checks
+        run: |
+          shellcheck install.sh bench/*.sh
+          python3 -m py_compile bench/*.py
