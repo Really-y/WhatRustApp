@@ -55,8 +55,16 @@ extern "C" {
 
 const TICK_SECS: u32 = 15;
 /// While hidden: GC on the first two ticks after hiding (the second pass frees
-/// what the first one's finalizers released), then every 4 ticks (60 s).
-const GC_EVERY_TICKS: u32 = 4;
+/// what the first one's finalizers released), then every 20 ticks (5 min).
+/// Measured with a 400 MB heap: a GC every minute held the heap about 12 MB
+/// lower than no repeat at all, but tripled the hidden CPU use (0.36 -> 1.05 %
+/// of a core); JavaScriptCore does not shrink a hidden page's heap on its own.
+const GC_EVERY_TICKS: u32 = 20;
+
+/// Whether the `n`th hidden tick (1-based) runs a full GC.
+fn gc_due(n: u32) -> bool {
+    n <= 2 || n.is_multiple_of(GC_EVERY_TICKS)
+}
 
 static PAGE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static HIDDEN_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -116,7 +124,7 @@ extern "C" fn tick(_: Gpointer) -> c_int {
             return 1;
         }
         let n = HIDDEN_TICKS.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 2 || n.is_multiple_of(GC_EVERY_TICKS) {
+        if gc_due(n) {
             let t = std::time::Instant::now();
             JSSynchronousGarbageCollectForDebugging(ctx);
             malloc_trim(0);
@@ -159,5 +167,17 @@ pub unsafe extern "C" fn webkit_web_extension_initialize(ext: Gpointer) {
             0,
         );
         g_timeout_add_seconds(TICK_SECS, tick, ptr::null_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_right_after_hiding_then_every_five_minutes() {
+        let due: Vec<u32> = (1..=80).filter(|&n| gc_due(n)).collect();
+        assert_eq!(due, [1, 2, 20, 40, 60, 80]);
+        assert_eq!(GC_EVERY_TICKS * TICK_SECS, 300);
     }
 }

@@ -27,11 +27,11 @@ sw('disable-features', [
 ].join(','));
 // No component updater, variations fetches or other background traffic.
 sw('disable-background-networking');
-// Speed while visible: full JIT, GPU compositing, roomy heap cap (a tight cap
-// caused GC stalls). RAM is reclaimed only while hidden (see preload.js).
-// --expose-gc lets preload trigger that background GC.
+// Speed while visible: full JIT and a roomy heap cap (a tight cap caused GC
+// stalls). RAM is reclaimed only while hidden (see preload.js); --expose-gc lets
+// preload run that one background GC.
 sw('js-flags', '--max-old-space-size=1024 --expose-gc');
-// Software rendering by default, like walite-lite: measured ~45 MB less (GPU
+// Software rendering by default, like walite-lite: measured 33-40 MB less (GPU
 // process without GL/driver state). WALITE_GPU=1 turns GPU acceleration on.
 if (!env('WALITE_GPU') || env('WALITE_NO_GPU')) {
   sw('disable-gpu');

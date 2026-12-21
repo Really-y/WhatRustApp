@@ -17,11 +17,14 @@ webFrame.executeJavaScript(`(() => {
   window.Notification = W;
 })()`);
 
-// While hidden, force a full V8 GC and drop the renderer's resource cache:
-// first 15 s after hiding, then every 60 s (needs --expose-gc). Both timers are
-// cancelled as soon as the window is shown, so a GC never runs while visible.
+// While hidden, reclaim memory 15 s after hiding and then every 30 minutes: a
+// full V8 GC (needs --expose-gc) plus webFrame.clearCache(), which also signals
+// critical memory pressure (another full GC). This used to run every minute,
+// which freed nothing more (V8 shrinks a hidden page's heap on its own within a
+// few minutes) but cost 3-5 % of a core with a 100 MB heap. Both timers are
+// cancelled as soon as the window is shown, so this never runs while visible.
 const FIRST_MS = 15000;
-const EVERY_MS = 60000;
+const EVERY_MS = 30 * 60000;
 let first = null;
 let every = null;
 
