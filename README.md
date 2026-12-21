@@ -39,7 +39,34 @@ Same account, 16 GB machine, PSS from `/proc/*/smaps_rollup`:
 | **WhatRustApp Lite** `walite-lite` (Rust + WebKitGTK) | ❌ | **~470–700 MB** | not yet measured |
 | ZapZap (Python + QtWebEngine) | ✅ | ~1250 MB average, 1740 MB peak | ~4.7 GB after 2 days (3.5 GB of it swapped) |
 
-> Measurements are from one machine over a short period. Your numbers will vary with account size and chat history.
+> Measurements are from one machine over a short period, with versions before 0.5.0. Your numbers will vary with account size and chat history.
+
+**0.4.0 → 0.5.0**, measured with `bench/` (below) on the QR login page under Xvfb, one app at a time, total PSS of all the app's processes:
+
+| | visible | hidden 5 min | hidden 15 min | shown again | CPU while hidden |
+|---|---|---|---|---|---|
+| `walite` 0.4.0 | 431 MB | 391 MB | 399 MB | 398 MB | 1.2 % of one core |
+| `walite` 0.5.0 | **398 MB** | **359 MB** | **365 MB** | **384 MB** | 1.1 % |
+| `walite-lite` 0.4.0 | 345 MB | 343 MB | 343 MB | 347 MB | 0.3 % |
+| `walite-lite` 0.5.0 | **329 MB** | **328 MB** | **328 MB** | **332 MB** | 0.4 % |
+
+Repeated 5-minute runs (2–4 per version) give the same picture: `walite` uses 33–40 MB less while visible or hidden (its GPU process drops from 55 to 20 MB), `walite-lite` 9–16 MB less (its UI process drops from about 70 to 52 MB). "Shown again" varies most between runs. Logged in, both use more; the savings should stay about the same in MB, because they come from processes that don't hold chat data.
+
+<details>
+<summary>Tried and dropped (no gain, or a risk not worth it)</summary>
+
+| Idea | Result |
+|---|---|
+| CDP `Memory.simulatePressureNotification` while hidden | same PSS as without it |
+| V8 `--max-semi-space-size=4` / `--heap-growing-percent=30` | ±20 MB noise while hidden, +15 MB once shown again |
+| `--in-process-gpu` | +13 MB |
+| Disabling site isolation | still two renderers: the second one is WhatsApp's service worker |
+| Bypassing the service worker | −55…75 MB, but WhatsApp's offline and push handling run in it, so not safe |
+| `MALLOC_ARENA_MAX=2`, `JSC_smallHeapGrowthFactor=1.3` (lite) | +17…24 MB |
+| No EGL vendor for WebKit (lite) | WebKitGTK 2.52 aborts without EGL |
+| Calling `WTF::releaseFastMallocFreeMemory` while hidden (lite) | no change: WebKit's allocator already returns freed pages |
+
+</details>
 
 ## 🧩 Two flavours
 
