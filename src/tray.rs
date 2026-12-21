@@ -34,11 +34,7 @@ impl ksni::Tray for WaTray {
         }
     }
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
-        let rgba = draw_rgba(self.unread);
-        let argb = rgba
-            .chunks_exact(4)
-            .flat_map(|p| [p[3], p[0], p[1], p[2]])
-            .collect();
+        let argb = draw_rgba(self.unread).into_iter().flat_map(|[r, g, b, a]| [a, r, g, b]).collect();
         vec![ksni::Icon { width: SIZE, height: SIZE, data: argb }]
     }
     fn tool_tip(&self) -> ksni::ToolTip {
@@ -114,8 +110,8 @@ pub fn spawn(tx: async_channel::Sender<Cmd>) -> Tray {
 }
 
 /// Green round icon with a white chat bubble; red dot when there are unread messages.
-fn draw_rgba(unread: u32) -> Vec<u8> {
-    let mut buf = vec![0u8; (SIZE * SIZE * 4) as usize];
+fn draw_rgba(unread: u32) -> Vec<[u8; 4]> {
+    let mut buf = Vec::with_capacity((SIZE * SIZE) as usize);
     let c = (SIZE as f32 - 1.0) / 2.0;
     for y in 0..SIZE {
         for x in 0..SIZE {
@@ -137,14 +133,28 @@ fn draw_rgba(unread: u32) -> Vec<u8> {
                     px = [230, 40, 40, 255];
                 }
             }
-            let i = ((y * SIZE + x) * 4) as usize;
-            buf[i..i + 4].copy_from_slice(&px);
+            buf.push(px);
         }
     }
     buf
 }
 
 pub fn app_pixbuf(unread: u32) -> Pixbuf {
-    let bytes = glib::Bytes::from_owned(draw_rgba(unread));
+    let bytes = glib::Bytes::from_owned(draw_rgba(unread).concat());
     Pixbuf::from_bytes(&bytes, Colorspace::Rgb, true, 8, SIZE, SIZE, SIZE * 4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icon_shows_a_red_dot_only_when_unread() {
+        let at = |unread, x: i32, y: i32| draw_rgba(unread)[(y * SIZE + x) as usize];
+        assert_eq!(draw_rgba(0).len(), (SIZE * SIZE) as usize);
+        assert_eq!(at(0, 0, 0), [0; 4]); // transparent corner
+        assert_eq!(at(0, 16, 14), [255; 4]); // white bubble
+        assert_eq!(at(0, 25, 6), [37, 211, 102, 255]);
+        assert_eq!(at(3, 25, 6), [230, 40, 40, 255]);
+    }
 }
