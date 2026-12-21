@@ -41,16 +41,16 @@ Same account, 16 GB machine, PSS from `/proc/*/smaps_rollup`:
 
 > Measurements are from one machine over a short period, with versions before 0.5.0. Your numbers will vary with account size and chat history.
 
-**0.4.0 → 0.5.0**, measured with `bench/` (below) on the QR login page under Xvfb, one app at a time, total PSS of all the app's processes:
+**0.4.0 → 0.5.1**, measured with `bench/` (below) on the QR login page under Xvfb, one app at a time, median of two runs, total PSS of all the app's processes:
 
-| | visible | hidden 5 min | hidden 15 min | shown again | CPU while hidden |
+| | visible | hidden 1 min | hidden 5 min | shown again | CPU while hidden |
 |---|---|---|---|---|---|
-| `walite` 0.4.0 | 431 MB | 391 MB | 399 MB | 398 MB | 1.2 % of one core |
-| `walite` 0.5.0 | **398 MB** | **359 MB** | **365 MB** | **384 MB** | 1.1 % |
-| `walite-lite` 0.4.0 | 345 MB | 343 MB | 343 MB | 347 MB | 0.3 % |
-| `walite-lite` 0.5.0 | **329 MB** | **328 MB** | **328 MB** | **332 MB** | 0.4 % |
+| `walite` 0.4.0 | 458 MB | 430 MB | 410 MB | 424 MB | 1.56 % of one core |
+| `walite` 0.5.1 | **420 MB** | **392 MB** | **377 MB** | **390 MB** | **0.60 %** |
+| `walite-lite` 0.4.0 | 382 MB | 373 MB | 370 MB | 372 MB | 0.45 % |
+| `walite-lite` 0.5.1 | **372 MB** | **352 MB** | **350 MB** | **352 MB** | **0.37 %** |
 
-Repeated 5-minute runs (2–4 per version) give the same picture: `walite` uses 33–40 MB less while visible or hidden (its GPU process drops from 55 to 20 MB), `walite-lite` 9–16 MB less (its UI process drops from about 70 to 52 MB). "Shown again" varies most between runs. Logged in, both use more; the savings should stay about the same in MB, because they come from processes that don't hold chat data.
+`walite`'s GPU process drops from 66 to 20 MB with software rendering, and `walite-lite`'s UI process from about 85 to 62 MB without the DMA-BUF renderer. The hidden CPU comes from the background clean-up schedule: with a 100 MB JavaScript heap injected into the page to stand in for a logged-in account, `walite` went from 6.2 % to 1.3 % of a core while hidden, and `walite-lite` (400 MB heap) from 1.05 % to 0.48 %, with the same memory. Logged in, both apps use more RAM; the savings should stay about the same in MB, because they come from processes that don't hold chat data.
 
 <details>
 <summary>Tried and dropped (no gain, or a risk not worth it)</summary>
@@ -61,6 +61,10 @@ Repeated 5-minute runs (2–4 per version) give the same picture: `walite` uses 
 | V8 `--max-semi-space-size=4` / `--heap-growing-percent=30` | ±20 MB noise while hidden, +15 MB once shown again |
 | `--in-process-gpu` | +13 MB |
 | Disabling site isolation | still two renderers: the second one is WhatsApp's service worker |
+| Booting from a `data:` or `file:` page so the page can join the service worker's process | still two renderers, no change |
+| Network service inside the main process (`NetworkServiceInProcess2`) | −10 MB, but a network-stack crash would then take the whole app down instead of being restarted |
+| `--enable-low-end-device-mode` | −10…15 MB, with smaller rendering caches and unknown cost to scrolling and calls |
+| V8 `--optimize-for-size` | no change |
 | Bypassing the service worker | −55…75 MB, but WhatsApp's offline and push handling run in it, so not safe |
 | `MALLOC_ARENA_MAX=2`, `JSC_smallHeapGrowthFactor=1.3` (lite) | +17…24 MB |
 | No EGL vendor for WebKit (lite) | WebKitGTK 2.52 aborts without EGL |
@@ -114,14 +118,14 @@ Launch **WaLite** from your app menu, or run `walite`. Scan the QR code once wit
 
 **`walite` (main)**
 - `WALITE_HIDDEN=1`: start in the tray
-- `WALITE_GPU=1`: enable GPU acceleration. Off by default since 0.5.0: software rendering measured about 40 MB less (see *Measured memory*); turn it on if scrolling feels slow on a large screen
+- `WALITE_GPU=1`: enable GPU acceleration. Off by default since 0.5.0: software rendering measured 33–38 MB less (see *Measured memory*); turn it on if scrolling feels slow on a large screen
 - `WALITE_NO_CALL_FLAG=1`: don't force-enable web calling (see *How it works*); you get calls only if WhatsApp has enabled them for your account
 - `WALITE_NO_UA_HINTS=1`: don't override Client Hints (`navigator.userAgentData`) to report Google Chrome
 - `WALITE_SPELLCHECK=1`: enable spell checking with suggestions in the right-click menu (off by default: hunspell in the renderer costs RAM)
 
 **`walite-lite`**
 - `WALITE_MEM_LIMIT=<MB>`: web-process memory pressure limit (default `1200`, accepted range 400–16384)
-- `WALITE_GPU=1`: enable GPU acceleration (about +200 MB). Without it the WebKit DMA-BUF renderer is also turned off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, about 15 MB less), unless you set that variable yourself
+- `WALITE_GPU=1`: enable GPU acceleration (about +200 MB). Without it the WebKit DMA-BUF renderer is also turned off (`WEBKIT_DISABLE_DMABUF_RENDERER=1`, about 20 MB less), unless you set that variable yourself
 - `WALITE_WEBGL=1`: enable WebGL (off by default; WhatsApp does not need it)
 - `WALITE_NO_CALLS=1`: disable WebRTC
 - `WALITE_NO_BG_GC=1`: disable background reclaim (the JS GC and the memory-cache clearing while hidden)

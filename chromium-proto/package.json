@@ -2,7 +2,7 @@
   "name": "walite",
   "productName": "WaLite",
   "desktopName": "walite.desktop",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "main": "main.js",
   "description": "WhatsApp Web with calls on the system Chromium runtime, tuned for low RAM",

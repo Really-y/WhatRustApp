@@ -570,7 +570,7 @@ fn tune_environment() {
     if !env_flag("WALITE_GPU") {
         // The DMA-BUF renderer only serves accelerated compositing, which is off
         // without WALITE_GPU. Skipping it keeps GBM/EGL buffer state out of the
-        // UI process (measured: about -15 MB).
+        // UI process (measured: about -20 MB).
         set_default("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 }
