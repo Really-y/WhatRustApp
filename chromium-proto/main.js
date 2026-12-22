@@ -22,7 +22,7 @@ sw('disable-features', [
 // Speed while visible: full JIT, GPU compositing, roomy heap cap (a tight cap
 // caused GC stalls). RAM is reclaimed only while hidden (see preload.js).
 // --expose-gc lets preload trigger that background GC.
-sw('js-flags', '--max-old-space-size=1024 --expose-gc');
+sw('js-flags', '--max-old-space-size=4096 --expose-gc');
 if (process.env.WALITE_NO_GPU) sw('disable-gpu');
 
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ' +
